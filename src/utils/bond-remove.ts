@@ -10,9 +10,9 @@
  * not recreate the bond.
  *
  * Never absent the interface that carries `br-ex` (OVN default network). Taking
- * that uplink absent bricks the node. Lab NNS (az1): `br-ex` is an ovs-bridge
- * whose ports include VLAN `bond0.2102`; that VLAN's `base-iface` is `bond0`;
- * the default route next-hop-interface is `br-ex`.
+ * that uplink absent bricks the node. A common layout: `br-ex` is an ovs-bridge
+ * whose ports include a VLAN on `bond0` (VLAN `base-iface` is `bond0`), and the
+ * default route next-hop-interface is `br-ex`.
  *
  * OVS bonds (balance-slb) are not top-level interfaces: they are ports with
  * `link-aggregation` on an ovs-bridge. Removing one absents the owning bridge
@@ -29,9 +29,10 @@ import {
   NodeNetworkStateKind,
   NmstateInterfaceStatus,
   PlanMessage,
+  BOND_NNCP_LABELS,
   NNCP_MAX_UNAVAILABLE,
   OVS_BRIDGE_PREFIX,
-  lagPortNames,
+  nnsInterfaces,
   nodeMatchesNncpSelector,
   ovsBondsInInterfaces,
   planNncpTargets,
@@ -39,6 +40,7 @@ import {
   uniqueNodeNames,
   NncpTarget,
 } from './network-bond';
+import { BR_EX, NadLite, bridgePortNames, brExUplinkChain, lagPortNames, nadsOnInterfaces } from './node-net';
 
 export const BOND_TOOL_MANAGED_BY = new Set([
   'oct-network-bond',
@@ -49,8 +51,6 @@ export const BOND_TOOL_NAME_LABEL = 'network-bond';
 
 export const NNCP_APPLY_TIMEOUT_MS = 180_000;
 export const NNCP_APPLY_POLL_MS = 2_000;
-
-const BR_EX = 'br-ex';
 
 export type BondKind = 'linux' | 'ovs';
 
@@ -159,78 +159,6 @@ export function bondRefsInInterfaces(
 
 function nnsBondRef(nns: NodeNetworkStateKind, bondName: string): BondRef | undefined {
   return bondRefsInInterfaces(nnsInterfaces(nns)).find((b) => b.name === bondName);
-}
-
-function bridgePortNames(iface: NmstateInterfaceStatus): string[] {
-  const ports = iface.bridge?.port || [];
-  const names: string[] = [];
-  for (const p of ports) {
-    if (typeof p === 'string' && p) names.push(p);
-    else if (p && typeof p === 'object' && p.name) names.push(p.name);
-  }
-  return names;
-}
-
-function nnsInterfaces(nns: NodeNetworkStateKind): NmstateInterfaceStatus[] {
-  return nns.status?.currentState?.interfaces || [];
-}
-
-export function defaultRouteInterfaces(nns: NodeNetworkStateKind): string[] {
-  const routes = nns.status?.currentState?.routes;
-  const lists = [...(routes?.running || []), ...(routes?.config || [])];
-  const names = lists
-    .filter((r) => r.destination === '0.0.0.0/0' && r['next-hop-interface'])
-    .map((r) => r['next-hop-interface'] as string);
-  return Array.from(new Set(names));
-}
-
-/**
- * Interface names `br-ex` is built on, walking OVS/linux-bridge ports, VLAN
- * `base-iface`, and `controller`. Seeds from `br-ex` when present; also walks
- * the default-route next-hop when that hop is `br-ex` (or when `br-ex` is missing).
- */
-export function brExUplinkChain(nns: NodeNetworkStateKind): Set<string> {
-  const ifaces = nnsInterfaces(nns);
-  const byName = new Map<string, NmstateInterfaceStatus[]>();
-  for (const iface of ifaces) {
-    if (!iface.name) continue;
-    const list = byName.get(iface.name) || [];
-    list.push(iface);
-    byName.set(iface.name, list);
-  }
-
-  const seeds: string[] = [];
-  if (byName.has(BR_EX)) seeds.push(BR_EX);
-  for (const hop of defaultRouteInterfaces(nns)) {
-    if (hop === BR_EX || !byName.has(BR_EX)) {
-      if (!seeds.includes(hop)) seeds.push(hop);
-    }
-  }
-
-  // Walk down from br-ex (and the default-route interface): its ports, VLAN
-  // bases and bond members. Only the seeds climb to their controller, so a
-  // bridge that merely shares a NIC with br-ex (e.g. another OVS bridge on
-  // bond0) is not treated as part of br-ex.
-  const chain = new Set<string>();
-  const queue: Array<{ name: string; seed: boolean }> = seeds.map((name) => ({ name, seed: true }));
-  while (queue.length > 0) {
-    const { name, seed } = queue.pop() as { name: string; seed: boolean };
-    if (!name || chain.has(name)) continue;
-    chain.add(name);
-
-    for (const iface of byName.get(name) || []) {
-      for (const port of bridgePortNames(iface)) queue.push({ name: port, seed: false });
-      const base = iface.vlan?.['base-iface'];
-      if (base) queue.push({ name: base, seed: false });
-      if (seed && iface.controller) queue.push({ name: iface.controller, seed: false });
-    }
-
-    for (const iface of ifaces) {
-      if (iface.controller === name && iface.name) queue.push({ name: iface.name, seed: false });
-    }
-  }
-
-  return chain;
 }
 
 /** Nodes where the bond (or, for OVS, its bridge) is on the br-ex uplink chain. */
@@ -414,6 +342,24 @@ export function buildAbsentBondDesiredState(opts: {
   }
 
   return { interfaces };
+}
+
+/**
+ * The update Remove sends for one of the tool's policies: the absent desired
+ * state, one node at a time, and the tool's labels, so policies from older
+ * versions get the extension label the storefront's admission policies use.
+ */
+export function absentPolicyUpdate(current: NncpKind, desiredState: Record<string, unknown>) {
+  return {
+    ...current,
+    metadata: { ...current.metadata, labels: { ...(current.metadata.labels || {}), ...BOND_NNCP_LABELS } },
+    spec: {
+      ...(current.spec || {}),
+      nodeSelector: current.spec?.nodeSelector || {},
+      maxUnavailable: NNCP_MAX_UNAVAILABLE,
+      desiredState,
+    },
+  };
 }
 
 function k8sCondition(
@@ -661,6 +607,8 @@ export function planBondRemoval(opts: {
   nnsList: NodeNetworkStateKind[];
   nncps: NncpKind[];
   scopeNodeNames: string[];
+  /** NetworkAttachmentDefinitions in all namespaces (to warn about pods on the bond). */
+  nads?: NadLite[];
 }): BondRemovePlan {
   const bondName = opts.bondName.trim();
   const issues: PlanMessage[] = [];
@@ -737,6 +685,27 @@ export function planBondRemoval(opts: {
   });
   const unmanaged = Array.from(dependent).filter((d) => !extraNames.has(d));
   const stillInNns = nnsRefs.length > 0;
+
+  // Pods on macvlan/ipvlan/host-device networks over the bond (its bridge's
+  // internal interface for OVS, or a VLAN on it) lose that interface.
+  if (stillInNns) {
+    const bases = new Set([bondName, ...(bridge ? [bridge] : [])]);
+    const onBond = new Set([...Array.from(bases), ...Array.from(extraNames)]);
+    for (const nns of opts.nnsList) {
+      if (!applyNodes.has(nns.metadata.name)) continue;
+      for (const iface of nnsInterfaces(nns)) {
+        const base = iface.vlan?.['base-iface'];
+        if (iface.name && base && bases.has(base)) onBond.add(iface.name);
+      }
+    }
+    const nadUsers = nadsOnInterfaces(opts.nads || [], onBond);
+    if (nadUsers.length > 0) {
+      warnings.push({
+        key: 'Pods attached to {{nads}} use {{name}} directly and lose that network when the bond is removed.',
+        values: { nads: nadUsers.join(', '), name: bondName },
+      });
+    }
+  }
 
   if (unmanaged.length > 0 && stillInNns) {
     issues.push({
@@ -863,10 +832,7 @@ export function planBondRemoval(opts: {
         kind: 'NodeNetworkConfigurationPolicy',
         metadata: {
           name,
-          labels: {
-            'app.kubernetes.io/managed-by': 'oct-network-bond',
-            'app.kubernetes.io/name': 'network-bond',
-          },
+          labels: { ...BOND_NNCP_LABELS },
         },
         spec: {
           nodeSelector: target.nodeSelector,

@@ -55,6 +55,7 @@ import React, { FC, useCallback, useEffect, useMemo, useRef, useState } from 're
 
 import {
   MachineConfigPoolModel,
+  NetworkAttachmentDefinitionModel,
   NodeModel,
   NodeNetworkStateModel,
   NodeNetworkConfigurationPolicyModel,
@@ -62,6 +63,7 @@ import {
 } from '../utils/k8s-resources';
 import {
   BOND_MODES,
+  DEFAULT_BOND_MODE,
   BondIpv4Config,
   BondMode,
   Ipv4Mode,
@@ -74,7 +76,6 @@ import {
   NncpKind,
   XmitHashPolicy,
   XMIT_HASH_POLICIES,
-  NNCP_MAX_UNAVAILABLE,
   supportsXmitHashPolicy,
   xmitHashPoliciesForMode,
   isOvsBondMode,
@@ -86,7 +87,9 @@ import {
   getK8sErrorMessage,
   isForbiddenError,
   isMissingCrdError,
+  nmstateStatus,
   layoutNicsForNodes,
+  nicChecks,
   physicalNicsFromNns,
   planMcpNncps,
 } from '../utils/network-bond';
@@ -94,6 +97,7 @@ import {
   BondInventoryItem,
   NNCP_APPLY_POLL_MS,
   NNCP_APPLY_TIMEOUT_MS,
+  absentPolicyUpdate,
   listBondInventory,
   nnceProgressSummary,
   nncpApplyOutcome,
@@ -101,11 +105,20 @@ import {
   planBondRemoval,
   sleep,
 } from '../utils/bond-remove';
-import { fillSequentialAddresses, isIpv4, selectTargetNodes } from '../utils/node-ipv4';
+import {
+  ConfigNetworkLite,
+  OperatorNetworkLite,
+  clusterRangesFrom,
+  fillSequentialAddresses,
+  isIpv4,
+  selectTargetNodes,
+} from '../utils/node-ipv4';
+import { NadLite } from '../utils/node-net';
 import { toYaml } from '../utils/yaml';
 import dashboardLogger from '../utils/logger';
 import CommunityDisclaimer from './CommunityDisclaimer';
 import NmstateSetup, { useNmstateMissing } from './NmstateSetup';
+import { CustomResourceDefinitionModel, NNS_CRD } from '../utils/nmstate-install';
 import ExistingBondsCard from './ExistingBondsCard';
 
 import './network-bond.css';
@@ -169,10 +182,39 @@ const NetworkBondPage: FC = () => {
     namespaced: false,
   });
 
+  // NADs in all namespaces: Remove warns about pods attached directly to the bond.
+  const [nadList] = useK8sWatchResource<K8sResourceCommon[]>({
+    groupVersionKind: {
+      group: NetworkAttachmentDefinitionModel.apiGroup,
+      version: NetworkAttachmentDefinitionModel.apiVersion,
+      kind: NetworkAttachmentDefinitionModel.kind,
+    },
+    isList: true,
+  });
+
+  // The cluster's pod, service and OVN-Kubernetes ranges, for static addresses.
+  // Unreadable: OVN-Kubernetes defaults, no pod/service network check.
+  const [operatorNetwork] = useK8sWatchResource<K8sResourceCommon>({
+    groupVersionKind: { group: 'operator.openshift.io', version: 'v1', kind: 'Network' },
+    name: 'cluster',
+  });
+  const [configNetwork] = useK8sWatchResource<K8sResourceCommon>({
+    groupVersionKind: { group: 'config.openshift.io', version: 'v1', kind: 'Network' },
+    name: 'cluster',
+  });
+  const clusterRanges = useMemo(
+    () =>
+      clusterRangesFrom(
+        operatorNetwork as unknown as OperatorNetworkLite,
+        configNetwork as unknown as ConfigNetworkLite,
+      ),
+    [operatorNetwork, configNetwork],
+  );
+
   const [selectedMcpNames, setSelectedMcpNames] = useState<string[]>([]);
   const [selectedPorts, setSelectedPorts] = useState<string[]>([]);
   const [bondName, setBondName] = useState('bond0');
-  const [bondMode, setBondMode] = useState<BondMode>('802.3ad');
+  const [bondMode, setBondMode] = useState<BondMode>(DEFAULT_BOND_MODE);
   const [xmitHashPolicy, setXmitHashPolicy] = useState<XmitHashPolicy>('layer2');
   const [miimon, setMiimon] = useState('100');
   const [rebalanceInterval, setRebalanceInterval] = useState(
@@ -205,6 +247,7 @@ const NetworkBondPage: FC = () => {
   const mcps = useMemo(() => (mcpList as MachineConfigPoolKind[]) || [], [mcpList]);
   const nncps = useMemo(() => (nncpList as NncpKind[]) || [], [nncpList]);
   const nnces = useMemo(() => (nnceList as NnceKind[]) || [], [nnceList]);
+  const nads = useMemo(() => (nadList as unknown as NadLite[]) || [], [nadList]);
   const nncesRef = useRef(nnces);
   nncesRef.current = nnces;
 
@@ -250,8 +293,9 @@ const NetworkBondPage: FC = () => {
       nnsList: nns,
       nncps,
       scopeNodeNames,
+      nads,
     });
-  }, [removeTarget, selectedGroups, nodes, nns, nncps, scopeNodeNames]);
+  }, [removeTarget, selectedGroups, nodes, nns, nncps, scopeNodeNames, nads]);
 
   const createdNames = created.policyNames;
   const createdBondName = created.bondName;
@@ -291,6 +335,12 @@ const NetworkBondPage: FC = () => {
     return layoutNicsForNodes(allNics, targetNodeNames, selectedFingerprint.split(','));
   }, [allNics, targetNodeNames, selectedFingerprint]);
 
+  /** NICs that cannot be bonded on some target node (br-ex, enslaved, primary route) or need a warning. */
+  const nicCheck = useMemo(
+    () => nicChecks(nns, targetNodeNames, layoutNics.map((nic) => nic.name), nads),
+    [nns, targetNodeNames, layoutNics, nads],
+  );
+
   const ipv4: BondIpv4Config = useMemo(
     () => ({
       mode: ipv4Mode,
@@ -324,10 +374,14 @@ const NetworkBondPage: FC = () => {
         ignoreBondNames: createdBondName ? [createdBondName] : [],
         targetNodeNames,
         nodeAddresses,
+        nads,
+        clusterRanges,
       }),
     [
       targetNodeNames,
       nodeAddresses,
+      nads,
+      clusterRanges,
       selectedGroups,
       selectedPorts,
       nodes,
@@ -554,6 +608,7 @@ const NetworkBondPage: FC = () => {
         nnsList: nns,
         nncps,
         scopeNodeNames,
+        nads,
       });
       if (plan.issues.length > 0) {
         const msg = plan.issues.map((issue) => t(issue.key, issue.values)).join(' ');
@@ -584,15 +639,8 @@ const NetworkBondPage: FC = () => {
             })) as NncpKind;
             const updated = (await k8sUpdate({
               model: NodeNetworkConfigurationPolicyModel,
-              data: {
-                ...current,
-                spec: {
-                  ...(current.spec || {}),
-                  nodeSelector: current.spec?.nodeSelector || {},
-                  maxUnavailable: NNCP_MAX_UNAVAILABLE,
-                  desiredState: plan.desiredState,
-                },
-              } as unknown as K8sResourceCommon,
+              // Policies from older versions get the extension label too.
+              data: absentPolicyUpdate(current, plan.desiredState) as unknown as K8sResourceCommon,
             })) as NncpKind;
             const gen = updated.metadata.generation ?? (current.metadata.generation || 0) + 1;
             applied.push(updated.metadata.name);
@@ -649,7 +697,7 @@ const NetworkBondPage: FC = () => {
         setRemoving(false);
       }
     },
-    [selectedGroups, nodes, nns, nncps, scopeNodeNames, t, waitForNncpApply],
+    [selectedGroups, nodes, nns, nncps, scopeNodeNames, nads, t, waitForNncpApply],
   );
 
   const requestRemove = useCallback((item: BondInventoryItem) => {
@@ -659,6 +707,18 @@ const NetworkBondPage: FC = () => {
   }, []);
 
   const nmstateMissing = useNmstateMissing();
+  // Same CRD watch as useNmstateMissing (the SDK shares it): is the CRD there?
+  const [nnsCrd] = useK8sWatchResource<K8sResourceCommon>({
+    groupVersionKind: {
+      group: CustomResourceDefinitionModel.apiGroup,
+      version: CustomResourceDefinitionModel.apiVersion,
+      kind: CustomResourceDefinitionModel.kind,
+    },
+    name: NNS_CRD,
+  });
+  const nmstate = nmstateStatus(nnsError, nmstateMissing, Boolean(nnsCrd?.metadata?.name));
+  // NMState's CRDs are not installed: the page shows the install screen.
+  const nmstateAbsent = nmstate === 'absent';
   const nnsReady = nnsLoaded || Boolean(nnsError) || nmstateMissing;
   const nodesReady = nodesLoaded || Boolean(nodesError);
   const mcpsReady = mcpsLoaded || Boolean(mcpError);
@@ -691,19 +751,6 @@ const NetworkBondPage: FC = () => {
       });
     }
     return t('{{nodeCount}} nodes, mixed NIC layouts (cannot use as a group)', { nodeCount });
-  };
-
-  const enslavedLabel = (nic: LayoutNic): string | null => {
-    if (nic.enslavedNodeCount === 0 || nic.enslavedControllers.length === 0) return null;
-    const controller = nic.enslavedControllers.join(', ');
-    if (nic.enslavedNodeCount === nic.targetNodeCount) {
-      return `${t('Currently in')} ${controller}`;
-    }
-    return t('Currently in {{controller}} on {{enslaved}} of {{total}} nodes', {
-      controller,
-      enslaved: String(nic.enslavedNodeCount),
-      total: String(nic.targetNodeCount),
-    });
   };
 
   if (!nnsReady || !nodesReady || !mcpsReady) {
@@ -747,8 +794,18 @@ const NetworkBondPage: FC = () => {
       );
     }
 
-    if (nmstateMissing || (nnsError && isMissingCrdError(nnsError))) {
+    if (nmstateAbsent) {
       return <NmstateSetup missing />;
+    }
+    if (nmstate === 'reload') {
+      return (
+        <Alert variant="info" title={t('NMState is installed; reload the console to finish')} isInline>
+          {t('The console has not registered the NMState resource types yet.')}{' '}
+          <Button variant="link" isInline onClick={() => window.location.reload()}>
+            {t('Reload')}
+          </Button>
+        </Alert>
+      );
     }
 
     if (nnsError && isForbiddenError(nnsError)) {
@@ -844,7 +901,7 @@ const NetworkBondPage: FC = () => {
             </StackItem>
           )}
 
-          {nncpError && (
+          {nncpError && nmstate === 'ok' && (
             <StackItem>
               <Alert
                 variant="warning"
@@ -1016,23 +1073,31 @@ const NetworkBondPage: FC = () => {
                             </Thead>
                             <Tbody>
                               {layoutNics.map((nic) => {
-                                const enslaved = enslavedLabel(nic);
+                                const block = nicCheck.blocks.get(nic.name);
+                                const notes = block ? [block] : nicCheck.warnings.get(nic.name) || [];
+                                const checked = selectedPorts.includes(nic.name);
+                                const noteId = `netbond-nic-note-${nic.name}`;
                                 return (
                                   <Tr key={nic.name}>
                                     <Td>
                                       <Checkbox
                                         id={`netbond-nic-${nic.name}`}
-                                        isChecked={selectedPorts.includes(nic.name)}
-                                        onChange={(_event, checked) =>
-                                          togglePort(nic.name, Boolean(checked))
+                                        isChecked={checked}
+                                        // A blocked NIC that is still ticked stays enabled so it can be unticked.
+                                        isDisabled={Boolean(block) && !checked}
+                                        onChange={(_event, isChecked) =>
+                                          togglePort(nic.name, Boolean(isChecked))
                                         }
                                         aria-label={`${t('Select')} ${nic.name}`}
+                                        aria-describedby={notes.length ? noteId : undefined}
                                       />
                                     </Td>
                                     <Td dataLabel={t('Interface')}>
                                       {nic.name}
-                                      {enslaved && (
-                                        <div className="netbond-enslaved">{enslaved}</div>
+                                      {notes.length > 0 && (
+                                        <div id={noteId} className="netbond-enslaved">
+                                          {notes.map((n) => t(n.key, n.values)).join(' ')}
+                                        </div>
                                       )}
                                     </Td>
                                     <Td dataLabel={t('State')}>

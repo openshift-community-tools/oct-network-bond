@@ -13,7 +13,7 @@ Requirements: Node.js 20 and Corepack (it provides the Yarn version pinned in
 ```bash
 corepack enable
 yarn install
-yarn verify    # type check, translation keys, repository rules, production build
+yarn verify    # type check, translation keys, repository rules, unit tests, production build
 ```
 
 The same checks run in GitHub Actions on every pull request. A pull request

@@ -105,6 +105,18 @@ export const MachineConfigPoolModel: K8sModel = {
   namespaced: false,
 };
 
+/** Multus network. Remove warns about macvlan/ipvlan/host-device networks on the bond. */
+export const NetworkAttachmentDefinitionModel: K8sModel = {
+  apiVersion: 'v1',
+  apiGroup: 'k8s.cni.cncf.io',
+  kind: 'NetworkAttachmentDefinition',
+  abbr: 'NAD',
+  label: 'NetworkAttachmentDefinition',
+  labelPlural: 'NetworkAttachmentDefinitions',
+  plural: 'network-attachment-definitions',
+  namespaced: true,
+};
+
 export const VIRTUALIZATION_OS_IMAGES_NS = 'openshift-virtualization-os-images';
 
 export type BareMetalHostSpec = {
