@@ -7,8 +7,8 @@ Standalone OpenShift Console plugin that bonds physical NICs by MachineConfigPoo
 Deleting a policy does **not** remove a live Linux bond. **Remove** applies `state: absent` first, waits for NMState, then deletes the policy. The bond that carries `br-ex` (cluster default network) cannot be removed.
 
 - **Plugin ID:** `oct-network-bond`
-- **Version:** `0.3.0`
-- **Image:** `quay.io/openshift-community-tools/oct-network-bond:0.3.0-ocp4.22` and `:0.3.0-ocp4.21` (`<semver>-ocp<major.minor>`; always publish both minors; aliases `:0.1.2` / `:4.22` may still exist)
+- **Version:** `0.4.0`
+- **Image:** `quay.io/openshift-community-tools/oct-network-bond:0.4.0-ocp4.22` and `:0.4.0-ocp4.21` (`<semver>-ocp<major.minor>`; always publish both minors; aliases `:0.1.2` / `:4.22` may still exist)
 - **Git:** https://github.com/openshift-community-tools/oct-network-bond — `main` / optional `ocp-4.22` when PF/API differ; tags `v1.x.x`
 
 Validated on OpenShift **4.22** (PatternFly 6). Open from **Community Tools → Network** after the storefront (`oct-storefront`) and this plugin are enabled.
@@ -21,9 +21,9 @@ Old plugin ID `community-network-bond` requires a reinstall.
 
 | Mode | Name | Notes |
 | --- | --- | --- |
-| 1 | `active-backup` | Safe default. |
+| 1 | `active-backup` | Safe default, preselected for new bonds: works with any switch. |
 | 2 | `balance-xor` | XOR hash. Requires switch support: a static LAG (port-channel/EtherChannel with LACP disabled, e.g. `mode on`). UI warns "not recommended". Xmit hash policy: `layer2`, `layer2+3`, `layer3+4`, `vlan+srcmac`. |
-| 4 | `802.3ad` (LACP) | Requires switch support. Xmit hash policy: `layer2`, `layer2+3`, `layer3+4`. |
+| 4 | `802.3ad` (LACP) | Requires LACP configured on the switch ports; without it the bond loses connectivity. Xmit hash policy: `layer2`, `layer2+3`, `layer3+4`. |
 | 5 | `balance-tlb` | Adaptive transmit LB. UI warns "not recommended". |
 | 6 | `balance-alb` | Adaptive LB. UI warns "not recommended". |
 
@@ -36,7 +36,12 @@ Old plugin ID `community-network-bond` requires a reinstall.
 **Remove** on an OVS bond absents its bridge (and internal interface) and brings the NICs back up. It is blocked if the bridge carries `br-ex` or other ports still use it (for example OVN localnet patch ports).
 
 - **Single-NIC bond** is allowed but shows a warning ("single-NIC bond provides no redundancy").
-- **MachineConfigPool targeting:** MCPs fingerprinted by physical NIC names. Only MCPs with identical NIC sets can be combined. One NNCP per disjoint MCP; per-hostname selectors when MCPs overlap.
+- **NICs that cannot be bonded:** a NIC is disabled, with the reason, when on any selected node it carries `br-ex` (directly or through a Linux or OVS bond or a VLAN), already belongs to another bond (Linux or OVS) or bridge, or holds the node's primary (lowest-metric) default route. Untick the node to leave it out.
+- A NIC that only has an IP address or a secondary default route (for example a DHCP lease on a spare NIC) can be bonded, with a warning: the address goes away when it joins the bond. A NIC that carries VLAN interfaces or NetworkAttachmentDefinitions (macvlan, ipvlan, host-device) also gets a warning listing them.
+- **Bond names** must be free on every selected node: not the name of any existing interface, and not one OpenShift networking uses (`br-ex`, `br-int`, `br-local`, `ovs-system`, `genev_sys_*`, `ovn-k8s-*`, `lo`).
+- **MachineConfigPool targeting:** MCPs fingerprinted by physical NIC names. Only MCPs with identical NIC sets can be combined. One NNCP per disjoint MCP; per-hostname selectors when MCPs overlap or when a pool selects its nodes with `matchExpressions` (a policy's node selector takes labels only).
+- **Labels:** every policy the tool creates carries `communitytools.io/extension: oct-network-bond` as well as `app.kubernetes.io/managed-by: oct-network-bond`.
+- **Remove** warns about NetworkAttachmentDefinitions (macvlan, ipvlan, host-device) whose pods sit directly on the bond.
 - **Node targeting and per-node static IPv4:** after picking pools, untick nodes to leave them out (down to a single node). Static IPv4 takes one address per selected node (shared prefix length and gateway, optional sequential fill) and creates one policy per node, pinned with `kubernetes.io/hostname`.
 
 ## Navigation
@@ -56,4 +61,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md): setup, `yarn verify`, testing on your ow
 
 ## NMState
 
-The page needs the Kubernetes NMState operator. If it is not installed, the page offers a one-click install from `redhat-operators`.
+The page needs the Kubernetes NMState operator. If it is not installed, the page offers a one-click install from the cluster's operator catalogs. It reuses an existing Subscription and OperatorGroup, so it also finishes an install started from OperatorHub.

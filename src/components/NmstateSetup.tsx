@@ -47,7 +47,7 @@ const NmstateSetup: FC<{ missing: boolean }> = ({ missing }) => {
     setBusy(true);
     setError('');
     try {
-      await installNmstate(setMessage);
+      await installNmstate(setMessage, 'oct-network-bond');
       setMessage(t('NMState is installed.'));
     } catch (e) {
       setError(nmstateErrorMessage(e));
@@ -64,7 +64,7 @@ const NmstateSetup: FC<{ missing: boolean }> = ({ missing }) => {
     >
       <EmptyStateBody>
         {missing
-          ? t('This page reads and configures node interfaces with the Kubernetes NMState operator. Install it from redhat-operators with one click.')
+          ? t('This page reads and configures node interfaces with the Kubernetes NMState operator. Install it from the cluster operator catalogs with one click.')
           : t('The operator is installed, but nodes are not reporting their interfaces. Finishing the setup creates the NMState instance if it is missing.')}
       </EmptyStateBody>
       <EmptyStateFooter>

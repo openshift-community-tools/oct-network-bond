@@ -21,7 +21,7 @@ export type NodeIpv4NnsLite = {
     currentState?: {
       interfaces?: Array<{
         name?: string;
-        ipv4?: { address?: Array<{ ip?: string }> };
+        ipv4?: { address?: Array<{ ip?: string; 'prefix-length'?: number }> };
       }>;
     };
   };
@@ -30,6 +30,14 @@ export type NodeIpv4NnsLite = {
 const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 
 export const HOSTNAME_LABEL = 'kubernetes.io/hostname';
+
+/**
+ * nmstate `ipv4` for DHCP on the new interface. The node keeps its default
+ * route and DNS servers on br-ex: a DHCP gateway would add a second default
+ * route (traffic meant for br-ex could leave through this interface), and DHCP
+ * DNS servers would be added to the node's resolver.
+ */
+export const DHCP_IPV4 = { enabled: true, dhcp: true, 'auto-gateway': false, 'auto-dns': false };
 
 export function isIpv4(value: string | undefined): boolean {
   return Boolean(value && IPV4.test(value.trim()));
@@ -52,6 +60,91 @@ export function intToIpv4(n: number): string {
 
 function maskFor(prefix: number): number {
   return prefix <= 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+}
+
+/** True when the networks `a/aPrefix` and `b/bPrefix` share any address. */
+export function ipv4Overlaps(a: string, aPrefix: number, b: string, bPrefix: number): boolean {
+  const x = ipv4ToInt(a);
+  const y = ipv4ToInt(b);
+  if (x === undefined || y === undefined) return false;
+  const mask = maskFor(Math.min(aPrefix, bPrefix));
+  return (x & mask) >>> 0 === (y & mask) >>> 0;
+}
+
+/** Addresses a host interface must not use. */
+const SPECIAL_RANGES: { ip: string; prefix: number; key: string }[] = [
+  { ip: '0.0.0.0', prefix: 8, key: '{{address}} ({{node}}) is in 0.0.0.0/8, which hosts cannot use' },
+  { ip: '127.0.0.0', prefix: 8, key: '{{address}} ({{node}}) is a loopback address (127.0.0.0/8)' },
+  { ip: '169.254.0.0', prefix: 16, key: '{{address}} ({{node}}) is a link-local address (169.254.0.0/16)' },
+  { ip: '224.0.0.0', prefix: 4, key: '{{address}} ({{node}}) is a multicast address (224.0.0.0/4)' },
+];
+
+/**
+ * OVN-Kubernetes internal ranges (defaults): join subnet, transit switch
+ * subnet and masquerade subnet. A node subnet overlapping them breaks pod and
+ * service traffic.
+ */
+export const DEFAULT_OVN_INTERNAL_RANGES = ['100.64.0.0/16', '100.88.0.0/16', '169.254.0.0/17'];
+
+/** Cluster address ranges a static node address must stay out of (IPv4 CIDRs). */
+export type ClusterRanges = {
+  /** OVN-Kubernetes join, transit switch and masquerade subnets. */
+  ovnInternal: string[];
+  /** Pod network (clusterNetwork). */
+  clusterNetwork: string[];
+  /** Service network. */
+  serviceNetwork: string[];
+};
+
+/** Used until (or when) the cluster's network configuration cannot be read. */
+export const DEFAULT_CLUSTER_RANGES: ClusterRanges = {
+  ovnInternal: DEFAULT_OVN_INTERNAL_RANGES,
+  clusterNetwork: [],
+  serviceNetwork: [],
+};
+
+/** The parts of `networks.operator.openshift.io/cluster` read here. */
+export type OperatorNetworkLite = {
+  spec?: {
+    defaultNetwork?: {
+      ovnKubernetesConfig?: {
+        v4InternalSubnet?: string;
+        ipv4?: { internalJoinSubnet?: string; internalTransitSwitchSubnet?: string };
+        gatewayConfig?: { ipv4?: { internalMasqueradeSubnet?: string } };
+      };
+    };
+  };
+};
+
+/** The parts of `networks.config.openshift.io/cluster` read here. */
+export type ConfigNetworkLite = {
+  status?: { clusterNetwork?: Array<{ cidr?: string }>; serviceNetwork?: string[] };
+};
+
+/** `a.b.c.d/p` with p from 0 to 32. */
+export function isIpv4Cidr(value: string | undefined): boolean {
+  const [ip, prefix, extra] = (value || '').trim().split('/');
+  return extra === undefined && isIpv4(ip) && /^\d{1,2}$/.test(prefix || '') && Number(prefix) <= 32;
+}
+
+/**
+ * The cluster's ranges from its network configuration objects (either may be
+ * missing or unreadable): OVN-Kubernetes internal subnets fall back to their
+ * defaults, pod and service networks to none. IPv6 entries are ignored.
+ */
+export function clusterRangesFrom(operator?: OperatorNetworkLite, config?: ConfigNetworkLite): ClusterRanges {
+  const ovn = operator?.spec?.defaultNetwork?.ovnKubernetesConfig;
+  const pick = (value: string | undefined, fallback: string) => (isIpv4Cidr(value) ? value!.trim() : fallback);
+  const [join, transit, masquerade] = DEFAULT_OVN_INTERNAL_RANGES;
+  return {
+    ovnInternal: [
+      pick(ovn?.ipv4?.internalJoinSubnet || ovn?.v4InternalSubnet, join),
+      pick(ovn?.ipv4?.internalTransitSwitchSubnet, transit),
+      pick(ovn?.gatewayConfig?.ipv4?.internalMasqueradeSubnet, masquerade),
+    ],
+    clusterNetwork: (config?.status?.clusterNetwork || []).map((c) => (c?.cidr || '').trim()).filter(isIpv4Cidr),
+    serviceNetwork: (config?.status?.serviceNetwork || []).map((s) => (s || '').trim()).filter(isIpv4Cidr),
+  };
 }
 
 /** `a.b.c.d/p` network of an address. */
@@ -142,7 +235,9 @@ export type NodeIpv4Check = {
  * `targetInterface` is the interface the addresses go on (the new bridge or
  * bond). An address NodeNetworkState already reports anywhere else, on another
  * node or another interface, blocks Create: taking a node's br-ex address cuts
- * that node off.
+ * that node off. So do loopback, link-local, multicast and 0.0.0.0/8 addresses,
+ * addresses inside the cluster's pod or service network, and subnets
+ * overlapping OVN-Kubernetes internal ranges or the node's br-ex network.
  */
 export function checkNodeAddresses(opts: {
   nodeNames: string[];
@@ -151,6 +246,8 @@ export function checkNodeAddresses(opts: {
   gateway?: string;
   nns?: NodeIpv4NnsLite[];
   targetInterface?: string;
+  /** From {@link clusterRangesFrom}; {@link DEFAULT_CLUSTER_RANGES} when omitted. */
+  clusterRanges?: ClusterRanges;
 }): NodeIpv4Check {
   const issues: NodeIpv4Message[] = [];
   const warnings: NodeIpv4Message[] = [];
@@ -237,6 +334,11 @@ export function checkNodeAddresses(opts: {
     });
   }
 
+  for (const { node, ip } of valid) {
+    const issue = reservedRangeIssue(node, ip, prefix, opts.nns || [], opts.clusterRanges || DEFAULT_CLUSTER_RANGES);
+    if (issue) issues.push(issue);
+  }
+
   const nodeOf = new Map(valid.map(({ node, ip }) => [ip, node]));
   for (const use of addressesInUse(opts.nns || [], valid.map(({ ip }) => ip))) {
     const sameSpot = use.node === nodeOf.get(use.address) && use.iface === opts.targetInterface;
@@ -247,6 +349,67 @@ export function checkNodeAddresses(opts: {
   }
 
   return { issues, warnings };
+}
+
+/** True when `ip/prefix` overlaps the CIDR `range`. */
+function overlapsCidr(ip: string, prefix: number, range: string): boolean {
+  const [rIp, rPrefix] = range.split('/');
+  return ipv4Overlaps(ip, prefix, rIp, Number(rPrefix));
+}
+
+/**
+ * The first reserved range `ip/prefix` hits: special-use addresses, then
+ * OVN-Kubernetes internal ranges, then the cluster's pod and service networks
+ * (an address inside them takes that part of the network away from OVN), then
+ * the node's own br-ex networks (a second route to the machine network takes
+ * the node's traffic away from br-ex).
+ */
+function reservedRangeIssue(
+  node: string,
+  ip: string,
+  prefix: number,
+  nns: NodeIpv4NnsLite[],
+  ranges: ClusterRanges,
+): NodeIpv4Message | undefined {
+  const special = SPECIAL_RANGES.find((r) => ipv4Overlaps(ip, 32, r.ip, r.prefix));
+  if (special) return { key: special.key, values: { address: ip, node } };
+  const subnet = ipv4Subnet(ip, prefix)!;
+  const ovn = ranges.ovnInternal.find((r) => overlapsCidr(ip, prefix, r));
+  if (ovn) {
+    return {
+      key: '{{subnet}} ({{node}}) overlaps {{range}}, an OVN-Kubernetes internal range',
+      values: { subnet, node, range: ovn },
+    };
+  }
+  const pods = ranges.clusterNetwork.find((r) => overlapsCidr(ip, 32, r));
+  if (pods) {
+    return {
+      key: '{{address}} ({{node}}) is inside {{range}}, the cluster pod network',
+      values: { address: ip, node, range: pods },
+    };
+  }
+  const services = ranges.serviceNetwork.find((r) => overlapsCidr(ip, 32, r));
+  if (services) {
+    return {
+      key: '{{address}} ({{node}}) is inside {{range}}, the cluster service network',
+      values: { address: ip, node, range: services },
+    };
+  }
+  // NodeNetworkState reports br-ex twice, in no fixed order: the ovs-bridge
+  // (no address) and the ovs-interface that holds the node's address.
+  const brExAddresses = (nns.find((n) => n.metadata.name === node)?.status?.currentState?.interfaces || [])
+    .filter((i) => i.name === 'br-ex')
+    .flatMap((i) => i.ipv4?.address || []);
+  for (const addr of brExAddresses) {
+    const p = addr['prefix-length'];
+    if (addr.ip && typeof p === 'number' && ipv4Overlaps(ip, prefix, addr.ip, p)) {
+      return {
+        key: '{{subnet}} ({{node}}) overlaps {{range}}, the br-ex network of the node',
+        values: { subnet, node, range: ipv4Subnet(addr.ip, p)! },
+      };
+    }
+  }
+  return undefined;
 }
 
 /** Where the given addresses are already configured, from NodeNetworkState. */

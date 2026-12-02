@@ -3,7 +3,19 @@
  * NodeNetworkConfigurationPolicy is an implementation detail; the UI talks about bonds.
  */
 
-import { capPolicyName, checkNodeAddresses, perNodeTargets } from './node-ipv4';
+import { ClusterRanges, DHCP_IPV4, capPolicyName, checkNodeAddresses, perNodeTargets } from './node-ipv4';
+import {
+  NadLite,
+  configuredAddresses,
+  defaultRouteInterfaces,
+  interfaceNames,
+  interfacesOf,
+  isReservedInterfaceName,
+  lagPortNames,
+  nadsByHostInterface,
+  nicSharedUse,
+  nodeNetFacts,
+} from './node-net';
 
 export type NodeRole = 'control-plane' | 'worker' | 'other';
 
@@ -122,6 +134,7 @@ export type NmstateRoute = {
   'next-hop-address'?: string;
   'next-hop-interface'?: string;
   'table-id'?: number;
+  metric?: number;
 };
 
 export type NmstateInterfaceStatus = {
@@ -148,6 +161,10 @@ export type NmstateInterfaceStatus = {
   ipv4?: {
     enabled?: boolean;
     dhcp?: boolean;
+    address?: Array<{ ip?: string; 'prefix-length'?: number }>;
+  };
+  ipv6?: {
+    enabled?: boolean;
     address?: Array<{ ip?: string; 'prefix-length'?: number }>;
   };
 };
@@ -190,6 +207,16 @@ export type NncpResource = {
  * takes several nodes' networks (and ODF/etcd members) down together.
  */
 export const NNCP_MAX_UNAVAILABLE = 1;
+
+/**
+ * Labels on every policy this tool creates. `communitytools.io/extension` lets
+ * the storefront's admission policies and an uninstall find them.
+ */
+export const BOND_NNCP_LABELS: Readonly<Record<string, string>> = {
+  'app.kubernetes.io/managed-by': 'oct-network-bond',
+  'app.kubernetes.io/name': 'network-bond',
+  'communitytools.io/extension': 'oct-network-bond',
+};
 
 export type K8sCondition = {
   type?: string;
@@ -301,6 +328,11 @@ export type McpNicGroup = {
   mixed: boolean;
   missingNns: string[];
   noPhysicalNics: boolean;
+  /**
+   * The pool selects nodes with matchExpressions. A policy nodeSelector only
+   * takes labels, so such a pool is targeted node by node.
+   */
+  selectorHasExpressions: boolean;
 };
 
 /** One physical interface name across every targeted node (shared fingerprint). */
@@ -343,9 +375,15 @@ const EXCLUDED_NAME =
 const LINUX_IFACE_NAME = /^[a-zA-Z][a-zA-Z0-9_-]{0,14}$/;
 const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 
+/**
+ * Mode of a new bond. active-backup works with any switch; 802.3ad needs LACP
+ * configured on the switch ports and cuts the node off on switches without it.
+ */
+export const DEFAULT_BOND_MODE: BondMode = 'active-backup';
+
 export const BOND_MODES: BondModeInfo[] = [
-  { value: '802.3ad', label: '802.3ad (LACP)', category: 'linux' },
   { value: 'active-backup', label: 'Active-Backup', category: 'linux' },
+  { value: '802.3ad', label: '802.3ad (LACP)', category: 'linux' },
   {
     value: 'balance-xor',
     label: 'Balance XOR',
@@ -386,12 +424,6 @@ export const OVS_BRIDGE_PREFIX = 'br-';
 
 export function ovsBridgeName(bondName: string): string {
   return `${OVS_BRIDGE_PREFIX}${bondName.trim()}`;
-}
-
-export function lagPortNames(ports: NmstateLagPorts | undefined): string[] {
-  return (ports || [])
-    .map((p) => (typeof p === 'string' ? p : p?.name || ''))
-    .filter(Boolean);
 }
 
 /** An OVS bond: a port with link-aggregation on an ovs-bridge. */
@@ -444,6 +476,7 @@ export function getK8sErrorCode(err: unknown): number | undefined {
   return obj.json?.code ?? obj.status ?? obj.code;
 }
 
+/** The resource's CRD is not installed (the console SDK says "Model does not exist"). */
 export function isMissingCrdError(err: unknown): boolean {
   const code = getK8sErrorCode(err);
   if (code === 404) return true;
@@ -451,8 +484,35 @@ export function isMissingCrdError(err: unknown): boolean {
   return (
     msg.includes('could not find the requested resource') ||
     msg.includes('no matches for kind') ||
+    msg.includes('model does not exist') ||
     (msg.includes('nodenetworkstate') && msg.includes('not found'))
   );
+}
+
+/**
+ * The console has no model for the kind: its CRD is missing, or it was just
+ * installed and the console has not registered it yet.
+ */
+export function isModelMissingError(err: unknown): boolean {
+  return getK8sErrorMessage(err).toLowerCase().includes('model does not exist');
+}
+
+/**
+ * NMState status for the page. 'absent' shows the install screen; 'reload'
+ * means the CRD exists but the console has no model for it yet (NMState was
+ * just installed), so "Model does not exist" must not offer the install again.
+ * `crdMissing`/`crdPresent` come from the NodeNetworkState CRD lookup (both
+ * false while it loads or cannot be read).
+ */
+export function nmstateStatus(
+  nnsError: unknown,
+  crdMissing: boolean,
+  crdPresent: boolean,
+): 'absent' | 'reload' | 'ok' {
+  if (crdMissing) return 'absent';
+  if (nnsError && isModelMissingError(nnsError)) return crdPresent ? 'reload' : 'absent';
+  if (nnsError && isMissingCrdError(nnsError)) return 'absent';
+  return 'ok';
 }
 
 export function isForbiddenError(err: unknown): boolean {
@@ -541,7 +601,18 @@ export function validateBondName(name: string, mode?: BondMode): PlanMessage | u
       key: 'Bond name must start with a letter and use only letters, digits, underscore, or hyphen',
     };
   }
-  if (trimmed === 'lo') return { key: 'Bond name cannot be lo' };
+  if (isReservedInterfaceName(trimmed)) {
+    return {
+      key: 'Bond name {{name}} is reserved for OpenShift networking',
+      values: { name: trimmed },
+    };
+  }
+  if (mode && isOvsBondMode(mode) && isReservedInterfaceName(ovsBridgeName(trimmed))) {
+    return {
+      key: 'OVS bridge {{bridge}} (derived from the bond name) is reserved for OpenShift networking',
+      values: { bridge: ovsBridgeName(trimmed) },
+    };
+  }
   return undefined;
 }
 
@@ -678,6 +749,7 @@ export function buildMcpNicGroups(
       mixed,
       missingNns,
       noPhysicalNics,
+      selectorHasExpressions: (mcp.spec?.nodeSelector?.matchExpressions || []).length > 0,
     };
   });
 
@@ -754,21 +826,146 @@ export function layoutNicsForNodes(
   });
 }
 
-export function existingBondNamesOnNodes(
+export function nnsInterfaces(nns: NodeNetworkStateKind): NmstateInterfaceStatus[] {
+  return nns.status?.currentState?.interfaces || [];
+}
+
+type NicBlockReason = 'br-ex' | 'controller' | 'primary-route';
+
+/** Most serious first. */
+const NIC_BLOCK_ORDER: NicBlockReason[] = ['br-ex', 'controller', 'primary-route'];
+
+type NicHit = { node: string; controller?: string; vlans?: string[]; nads?: string[] };
+
+const nodeList = (hits: NicHit[]) => Array.from(new Set(hits.map((h) => h.node))).sort().join(', ');
+
+/**
+ * What stops or warns about putting each NIC into a new bond, over the nodes.
+ *
+ * Blocked (taking the NIC into a bond can cut the node off): on any node the
+ * NIC is part of br-ex (the cluster default network), is already a port of
+ * another bond or bridge (an OVS bond member counts even without a
+ * `controller`), or holds the node's lowest-metric default route.
+ *
+ * Warned (only when not blocked): the NIC has an IP address (link-local
+ * ignored) or a secondary default route, typically a DHCP lease on a spare
+ * NIC, which is lost on bonding; VLAN interfaces are built on the NIC; NADs
+ * attach pods to the NIC or one of its VLANs.
+ *
+ * NICs that are free on every node are in neither map. Each node is read once.
+ */
+export function nicChecks(
+  nnsList: NodeNetworkStateKind[],
+  nodeNames: string[],
+  nicNames: string[],
+  nads: NadLite[] = [],
+): { blocks: Map<string, PlanMessage>; warnings: Map<string, PlanMessage[]> } {
+  const want = new Set(nodeNames);
+  type Reason = NicBlockReason | 'address-or-route' | 'shared';
+  const perNic = new Map<string, Map<Reason, NicHit[]>>();
+  const add = (nic: string, reason: Reason, hit: NicHit) => {
+    const byReason = perNic.get(nic) || new Map<Reason, NicHit[]>();
+    byReason.set(reason, [...(byReason.get(reason) || []), hit]);
+    perNic.set(nic, byReason);
+  };
+
+  const nadsByHost = nadsByHostInterface(nads);
+  for (const nns of nnsList) {
+    const node = nns.metadata.name;
+    if (!want.has(node)) continue;
+    const facts = nodeNetFacts(nns);
+    // Without br-ex the chain is only the default-route interfaces: primaryRoutes blocks the real primary.
+    const chain = facts.hasBrEx ? facts.brExChain : new Set<string>();
+    const ifaces = interfacesOf(nns);
+    const defaultHops = defaultRouteInterfaces(nns);
+    for (const nic of nicNames) {
+      const own = ifaces.filter((iface) => iface.name === nic);
+      if (chain.has(nic)) add(nic, 'br-ex', { node });
+      const controller = own.find((iface) => iface.controller)?.controller || facts.ovsBondOf.get(nic);
+      if (controller) add(nic, 'controller', { node, controller });
+      if (facts.primaryRoutes.has(nic)) add(nic, 'primary-route', { node });
+      if (defaultHops.has(nic) || own.some((iface) => configuredAddresses(iface).length > 0)) {
+        add(nic, 'address-or-route', { node });
+      }
+      const shared = nicSharedUse(nns, nic, nadsByHost);
+      if (shared.vlanChildren.length || shared.nads.length) {
+        add(nic, 'shared', { node, vlans: shared.vlanChildren, nads: shared.nads });
+      }
+    }
+  }
+
+  const blocks = new Map<string, PlanMessage>();
+  const warnings = new Map<string, PlanMessage[]>();
+  for (const nic of nicNames) {
+    const byReason = perNic.get(nic);
+    if (!byReason) continue;
+    const reason = NIC_BLOCK_ORDER.find((r) => byReason.has(r));
+    if (reason) {
+      const hits = byReason.get(reason)!;
+      const nodes = nodeList(hits);
+      if (reason === 'br-ex') {
+        blocks.set(nic, {
+          key: 'Cannot bond {{nic}}: it carries br-ex (cluster default network) on {{nodes}}.',
+          values: { nic, nodes },
+        });
+      } else if (reason === 'controller') {
+        const controller = Array.from(new Set(hits.map((h) => h.controller || ''))).sort().join(', ');
+        blocks.set(nic, {
+          key: 'Cannot bond {{nic}}: it is already a port of {{controller}} on {{nodes}}.',
+          values: { nic, controller, nodes },
+        });
+      } else {
+        blocks.set(nic, {
+          key: 'Cannot bond {{nic}}: it carries the primary default route (lowest metric, not on br-ex) on {{nodes}}.',
+          values: { nic, nodes },
+        });
+      }
+      continue;
+    }
+
+    const notes: PlanMessage[] = [];
+    const addressHits = byReason.get('address-or-route');
+    if (addressHits) {
+      notes.push({
+        key: '{{nic}} has an IP address or a default route on {{nodes}}, usually a DHCP lease from the automatic NetworkManager profile of a spare NIC. Bonding it is normally safe because node API traffic runs over br-ex, but that address goes away once the NIC joins the bond.',
+        values: { nic, nodes: nodeList(addressHits) },
+      });
+    }
+    const sharedHits = byReason.get('shared') || [];
+    const vlanHits = sharedHits.filter((h) => h.vlans?.length);
+    if (vlanHits.length) {
+      notes.push({
+        key: '{{nic}} carries the VLAN interfaces {{vlans}} on {{nodes}}. VLAN interfaces on a bond member stop working once the NIC joins the bond: recreate them on the bond afterwards, or pick another NIC.',
+        values: { nic, vlans: Array.from(new Set(vlanHits.flatMap((h) => h.vlans || []))).sort().join(', '), nodes: nodeList(vlanHits) },
+      });
+    }
+    const nadHits = sharedHits.filter((h) => h.nads?.length);
+    if (nadHits.length) {
+      notes.push({
+        key: 'Pods attached to {{nads}} use {{nic}} or a VLAN interface on it on {{nodes}}, and lose that network once the NIC joins the bond.',
+        values: { nic, nads: Array.from(new Set(nadHits.flatMap((h) => h.nads || []))).sort().join(', '), nodes: nodeList(nadHits) },
+      });
+    }
+    if (notes.length) warnings.set(nic, notes);
+  }
+  return { blocks, warnings };
+}
+
+/**
+ * Every interface name on each of the nodes, of any type, plus OVS bridge port
+ * names (an OVS bond is a bridge port, not an interface). A new bond must not
+ * reuse any of them.
+ */
+export function interfaceNamesOnNodes(
   nnsList: NodeNetworkStateKind[],
   nodeNames: string[],
 ): Map<string, string[]> {
   const want = new Set(nodeNames);
   const out = new Map<string, string[]>();
   for (const nns of nnsList) {
-    const nodeName = nns.metadata.name;
-    if (!want.has(nodeName)) continue;
-    const ifaces = nns.status?.currentState?.interfaces || [];
-    const names = ifaces
-      .filter((iface) => (iface.type || '').toLowerCase() === 'bond' && iface.name)
-      .map((iface) => iface.name as string);
-    ovsBondsInInterfaces(ifaces).forEach((b) => names.push(b.name));
-    if (names.length) out.set(nodeName, Array.from(new Set(names)));
+    if (!want.has(nns.metadata.name)) continue;
+    const names = interfaceNames(nns);
+    if (names.length) out.set(nns.metadata.name, names);
   }
   return out;
 }
@@ -817,6 +1014,7 @@ export function nncpsDefiningNameForNodes(
   return hits.sort();
 }
 
+/** Interface names in use on the nodes or in policies for them (to suggest a free bond name). */
 export function collectUsedBondNames(
   nnsList: NodeNetworkStateKind[],
   nncps: NncpKind[],
@@ -824,7 +1022,7 @@ export function collectUsedBondNames(
   nodeNames: string[],
 ): Set<string> {
   const used = new Set<string>();
-  Array.from(existingBondNamesOnNodes(nnsList, nodeNames).values()).forEach((names) => {
+  Array.from(interfaceNamesOnNodes(nnsList, nodeNames).values()).forEach((names) => {
     names.forEach((n) => used.add(n));
   });
   const want = new Set(nodeNames);
@@ -859,6 +1057,8 @@ export type NncpTarget = {
  * Compact/SNO (same nodes in master+worker): one covering selector.
  * Disjoint pools (typical HA master vs worker): one NNCP per pool.
  * Partial overlap: per-hostname so the same bond is never applied twice.
+ * A pool whose selector has matchExpressions cannot be written as a policy
+ * nodeSelector (labels only) without reaching other nodes: per-hostname too.
  */
 export function planNncpTargets(groups: McpNicGroup[]): {
   mode: 'mcp' | 'per-node';
@@ -866,7 +1066,8 @@ export function planNncpTargets(groups: McpNicGroup[]): {
 } {
   if (groups.length === 0) return { mode: 'mcp', targets: [] };
   const union = uniqueNodeNames(groups);
-  const hasSelector = (g: McpNicGroup) => Object.keys(g.nodeSelector).length > 0;
+  const hasSelector = (g: McpNicGroup) =>
+    Object.keys(g.nodeSelector).length > 0 && !g.selectorHasExpressions;
   const covers = groups.filter((g) => sameNodeSet(g.nodeNames, union) && hasSelector(g));
   if (covers.length > 0) {
     const cover =
@@ -903,6 +1104,21 @@ export function planNncpTargets(groups: McpNicGroup[]): {
   };
 }
 
+/**
+ * A warning when only matchExpressions on a selected pool force one policy
+ * per node (a policy nodeSelector takes labels only, and the pool's labels
+ * alone would reach nodes outside the pool). Same as in oct-network-bridge.
+ */
+export function matchExpressionsWarning(groups: McpNicGroup[]): PlanMessage | undefined {
+  const pools = groups.filter((g) => g.selectorHasExpressions);
+  if (pools.length === 0 || planNncpTargets(groups).mode !== 'per-node') return undefined;
+  if (planNncpTargets(groups.map((g) => ({ ...g, selectorHasExpressions: false }))).mode !== 'mcp') return undefined;
+  return {
+    key: 'Pool {{pools}} selects its nodes with matchExpressions, which a policy nodeSelector cannot express, so one policy is created per node. Nodes that join the pool later are not covered.',
+    values: { pools: pools.map((g) => g.mcpName).join(', ') },
+  };
+}
+
 export function sanitizeK8sName(raw: string): string {
   const s = raw
     .toLowerCase()
@@ -915,7 +1131,7 @@ export function sanitizeK8sName(raw: string): string {
 
 function ipv4Spec(ipv4: BondIpv4Config): Record<string, unknown> {
   if (ipv4.mode === 'dhcp') {
-    return { enabled: true, dhcp: true };
+    return { ...DHCP_IPV4 };
   }
   if (ipv4.mode === 'static') {
     return {
@@ -1055,10 +1271,7 @@ function buildNncp(opts: {
     kind: 'NodeNetworkConfigurationPolicy',
     metadata: {
       name: opts.name,
-      labels: {
-        'app.kubernetes.io/managed-by': 'oct-network-bond',
-        'app.kubernetes.io/name': 'network-bond',
-      },
+      labels: { ...BOND_NNCP_LABELS },
     },
     spec: {
       nodeSelector: opts.nodeSelector,
@@ -1101,6 +1314,10 @@ export function planMcpNncps(opts: {
   targetNodeNames?: string[];
   /** Static IPv4: one address per node name (shared prefix length and gateway from `ipv4`). */
   nodeAddresses?: Record<string, string>;
+  /** NetworkAttachmentDefinitions in all namespaces (warns about pods on a NIC or its VLANs). */
+  nads?: NadLite[];
+  /** The cluster's pod, service and OVN-Kubernetes ranges, for static addresses. */
+  clusterRanges?: ClusterRanges;
 }): NncpPlan {
   const issues: PlanMessage[] = [];
   const warnings: PlanMessage[] = [];
@@ -1143,6 +1360,7 @@ export function planMcpNncps(opts: {
       nns: opts.nnsList,
       // The address goes on the bond, or on the bridge's internal interface for OVS.
       targetInterface: ovs ? ovsBridgeName(opts.bondName) : opts.bondName.trim(),
+      clusterRanges: opts.clusterRanges,
     });
     issues.push(...addressCheck.issues);
     warnings.push(...addressCheck.warnings);
@@ -1184,6 +1402,10 @@ export function planMcpNncps(opts: {
       key: 'Bonds typically require 2 or more NICs for redundancy and load balancing. A single-NIC bond provides no failover capability.',
     });
   }
+  // The page disables blocked NICs; refuse them here too.
+  const nicCheck = nicChecks(opts.nnsList, targetNodeNames, ports, opts.nads);
+  issues.push(...Array.from(nicCheck.blocks.values()));
+  warnings.push(...Array.from(nicCheck.warnings.values()).flat());
 
   const bondName = opts.bondName.trim();
   if (bondName && ports.includes(bondName)) {
@@ -1195,9 +1417,10 @@ export function planMcpNncps(opts: {
 
   const ignoreNncp = new Set(opts.ignoreNncpNames || []);
   const ignoreBond = new Set(opts.ignoreBondNames || []);
+  // Any interface with this name (bond, NIC, bridge, VLAN, OVS port...) on a target node.
   const nodesWithBond: string[] = [];
-  const existingBonds = existingBondNamesOnNodes(opts.nnsList, targetNodeNames);
-  Array.from(existingBonds.entries()).forEach(([nodeName, names]) => {
+  const existingNames = interfaceNamesOnNodes(opts.nnsList, targetNodeNames);
+  Array.from(existingNames.entries()).forEach(([nodeName, names]) => {
     if (names.includes(bondName) && !ignoreBond.has(bondName)) nodesWithBond.push(nodeName);
   });
   const conflictingNncps = bondName
@@ -1274,6 +1497,8 @@ export function planMcpNncps(opts: {
     opts.ipv4.mode === 'static' ||
     targetNodeNames.length < poolNodeNames.length;
   const mode: 'mcp' | 'per-node' = perNode ? 'per-node' : 'mcp';
+  const expressionsWarning = matchExpressionsWarning(opts.selectedGroups);
+  if (expressionsWarning) warnings.push(expressionsWarning);
   const selectedMcpSuffix = opts.selectedGroups
     .map((g) => g.mcpName)
     .sort()
