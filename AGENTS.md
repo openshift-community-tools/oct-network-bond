@@ -4,6 +4,14 @@ This is a **standalone ConsolePlugin** (`oct-network-bond`). It is **OpenShift C
 
 Do not add Community Tools category nav here. Users open this page from the storefront Network hub (**Open** / `/community-tools/network/bond`).
 
+## How this module fits OCT
+
+This repository is an OCT extension. Build and release it as the guide says: **[Building an OCT extension](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md)** (oct-storefront `docs/extension-standard.md`). When this file and the guide disagree, the guide wins; fix this file. The exception: released identifiers (routes, proxy aliases, ports, Service and ServiceAccount names) stay as they are, even where they differ from the guide's conventions.
+
+- **Shape:** plugin-only. The page does its work in the browser with the signed-in user's own permissions (console SDK); no backend, no companions.
+- **Catalog entry:** oct-storefront `catalog/tools/oct-network-bond.yaml`. After editing it, run `python3 scripts/gen-catalog.py` there; `catalog/community.yaml` is generated from the tool files and never edited by hand.
+- **Current release model:** plugin-only rows (no manifest of their own). The storefront installs them from its bundled plugin manifest, `catalog/deploy/oct-network-bond.yaml` (`deploy/install.yaml` here is the same file), and sets the row's image on the plugin Deployment. A release is the two image tags, the `v<x.y.z>` tag and a catalog pull request with two rows ([guide, 3.7](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#37-release-images-bundle-tag-catalog-pull-request)); in that pull request also bump the plugin image in `catalog/deploy/oct-network-bond.yaml`, which `scripts/validate-catalog.sh` checks against the newest row. No storefront release is needed. A change to the manifests themselves (not only the image) changes that file, and reaches clusters only with a storefront release.
+
 ## Identifiers
 
 | | Value |
@@ -71,7 +79,7 @@ Uses `useNavigate` from `react-router-dom-v5-compat` (^6.30.0). Breadcrumb and "
 
 ## Storefront registration
 
-Catalog PR against `oct-storefront` `catalog/community.yaml` (`source: community`, `category: network`, `spec.git: https://github.com/openshift-community-tools/oct-network-bond`, `spec.versions[]` with `version` + `openshift` + combined `image`). `spec.href` must stay `/community-tools/network/bond` unless `console-extensions.json` changes.
+Catalog pull request against oct-storefront `catalog/tools/oct-network-bond.yaml`, then `python3 scripts/gen-catalog.py` (`source: community`, `category: network`, `spec.git: https://github.com/openshift-community-tools/oct-network-bond`, `spec.versions[]` with `version`, `channel`, `openshift`, combined `image` and `gitRef`). `spec.href` must stay `/community-tools/network/bond` unless `console-extensions.json` changes.
 
 ## Add must go Ready
 
