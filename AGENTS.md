@@ -91,7 +91,7 @@ No PatternFly CSS imports. Prefix CSS `netbond-` / existing `network-bond-`.
 
 ## No environment-specific hardcoding
 
-Never bake in lab networks, StorageClasses, hostnames, or similar. Bonds, VLANs, and interfaces come from the user’s form and live NMState — not from constants. See `.cursor/rules/oct-no-env-hardcoding.mdc`.
+Never bake in lab networks, StorageClasses, hostnames, or similar. Bonds, VLANs, and interfaces come from the user’s form and live NMState — not from constants. See the guide's rule ([8.6](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#86-no-environment-hardcoding)).
 
 ## Releasing
 

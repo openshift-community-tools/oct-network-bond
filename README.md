@@ -57,7 +57,7 @@ Deploy: edit the image in `deploy/install.yaml`, `oc apply -f deploy/install.yam
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md): setup, `yarn verify`, testing on your own cluster and the project rules. Do **not** hardcode environment-specific values (VLAN IDs, CIDRs, lab bond names, StorageClasses, hostnames); the UI reads live NMState and the user supplies the bond. Agents: `.cursor/rules/oct-no-env-hardcoding.mdc`.
+See [CONTRIBUTING.md](CONTRIBUTING.md): setup, `yarn verify`, testing on your own cluster and the project rules. Do **not** hardcode environment-specific values (VLAN IDs, CIDRs, lab bond names, StorageClasses, hostnames); the UI reads live NMState and the user supplies the bond. See the guide's rule ([8.6](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#86-no-environment-hardcoding)).
 
 ## NMState
 
